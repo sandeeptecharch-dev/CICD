@@ -12,7 +12,7 @@ function requestHandler(request, response) {
   if (request.method === 'GET' && request.url === '/') {
     response.writeHead(200);
     response.end(JSON.stringify({
-      message: 'Hello from Node.js, Jenkins, and Terraform!',
+      message: 'Hello from Node.js, kubernetes Jenkins, and Terraform!',
       environment: process.env.APP_ENV || 'development'
     }));
     return;
