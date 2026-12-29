@@ -1,0 +1,125 @@
+# CD = Continuous Deployment: put the image that CI built onto the server.
+#
+#   SSH to server -> pull image -> stop old -> remove old -> run new -> health check
+#
+# If the new container is not healthy, the previous image is started again.
+name: CD
+
+on:
+  # Runs after the workflow named "CI" finishes on main.
+  # GitHub only listens to this trigger when cd.yml is on the default branch.
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  # Manual run: deploy any earlier image again, for example to roll back.
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: Image tag to deploy (a full commit SHA, or latest)
+        required: true
+        default: latest
+
+permissions: {} # this workflow does not need the GitHub API
+
+# Never run two deployments at the same time, and never cancel one halfway.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to production
+    # "completed" also includes failed runs, so check for success.
+    # Pull request runs are excluded because they do not push an image.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event != 'pull_request')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    env:
+      DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+      IMAGE_NAME: node-terraform-demo
+      IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha }}
+      SSH_HOST: ${{ vars.SSH_HOST }}
+      SSH_USER: ${{ vars.SSH_USER }}
+      SSH_PORT: ${{ vars.SSH_PORT || '22' }}
+    steps:
+      - name: Prepare the SSH connection
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          for name in DOCKERHUB_USERNAME SSH_HOST SSH_USER SSH_PRIVATE_KEY SSH_KNOWN_HOSTS; do
+            if [ -z "${!name}" ]; then
+              echo "::error::$name is missing. Add it in Settings > Secrets and variables > Actions."
+              exit 1
+            fi
+          done
+          if [[ ! "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::The image tag is not valid."
+            exit 1
+          fi
+          umask 077 # new files are readable only by this user, which SSH requires for keys
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Replace the container on the server
+        run: |
+          IMAGE="$DOCKERHUB_USERNAME/$IMAGE_NAME:$IMAGE_TAG"
+
+          # Everything between the two EOF lines runs on the server, not on the runner.
+          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+            "$SSH_USER@$SSH_HOST" bash -s -- "$IMAGE" "$IMAGE_NAME" <<'EOF'
+          set -euo pipefail
+          image="$1"
+          container="$2"
+
+          start_container() {
+            docker run --detach --name "$container" --restart unless-stopped \
+              --publish 3000:3000 --env APP_ENV=production "$1"
+          }
+
+          is_healthy() {
+            for _ in $(seq 1 10); do
+              if docker exec "$container" wget -q --spider http://127.0.0.1:3000/health </dev/null; then
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+
+          echo "Pulling $image"
+          docker pull "$image" # if this fails, the old container keeps running
+
+          previous="$(docker inspect --type container --format '{{.Image}}' "$container" 2>/dev/null || true)"
+          if [ -n "$previous" ]; then
+            echo "Stopping and removing the old container"
+            docker stop "$container"
+            docker rm "$container"
+          fi
+
+          echo "Starting the new container"
+          if start_container "$image" && is_healthy; then
+            echo "Deployed $image"
+            exit 0
+          fi
+
+          echo "The new container is not healthy. Its logs:"
+          docker logs --tail 50 "$container" || true
+          docker rm --force "$container" || true
+          if [ -n "$previous" ]; then
+            echo "Starting the previous image again"
+            start_container "$previous"
+          fi
+          exit 1
+          EOF
+
+      - name: Remove the SSH key from the runner
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
